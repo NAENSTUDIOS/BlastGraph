@@ -1,0 +1,84 @@
+name: BlastGraph CI (Offline Core + Web Workbench)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Deny all GITHUB_TOKEN permissions unless explicitly granted to a job.
+permissions: {}
+
+jobs:
+  core-python:
+    permissions:
+      contents: read
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies
+        run: python -m pip install pytest ruff rfc8785 setuptools wheel
+
+      - name: Lint and format check
+        run: |
+          ruff check src tests
+          ruff format --check src tests
+
+      - name: Run core, determinism, and AST zero-cloud boundary tests
+        run: pytest -v
+
+      - name: Build pure-Python wheel
+        run: python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist .
+
+  web-workbench:
+    needs: core-python
+
+    permissions:
+      contents: read
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build core wheel and sync public assets
+        run: |
+          python -m pip install setuptools wheel
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist .
+          mkdir -p web/public/wheels web/public/scenarios web/public/pyodide
+          cp dist/blastgraph_core-1.0.0-py3-none-any.whl web/public/wheels/
+          cp fixtures/*.json web/public/scenarios/
+
+      - name: Install web deps and copy local Pyodide runtime
+        working-directory: web
+        run: |
+          npm ci
+          cp node_modules/pyodide/pyodide.* node_modules/pyodide/python_stdlib.zip node_modules/pyodide/pyodide-lock.json public/pyodide/
+
+      - name: Typecheck, test, and build static site
+        working-directory: web
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
