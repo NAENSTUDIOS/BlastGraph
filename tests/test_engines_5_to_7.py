@@ -123,3 +123,28 @@ def test_offline_cli_validate_and_analyze(tmp_path: Path) -> None:
         (out_dir / "report.json").read_bytes()
     )
     assert manifest["report_sha256"] == sha256_hex(canonical_hashable_report_bytes(report_obj))
+
+
+def test_progress_callback_emits_authentic_stage_events_without_altering_hash() -> None:
+    raw = (FIXTURES_DIR / "scenario_1_bastion_to_rds.json").read_bytes()
+    events: list[dict] = []
+    baseline = analyze_plan_bytes(raw)
+    streamed = analyze_plan_bytes(raw, progress_callback=events.append)
+
+    assert streamed["manifest"]["report_sha256"] == baseline["manifest"]["report_sha256"]
+    stage_ids = [ev["stageId"] for ev in events]
+    assert "input_validation" in stage_ids
+    assert "terraform_normalization" in stage_ids
+    assert "iam_analysis" in stage_ids
+    assert "vpc_reachability" in stage_ids
+    assert "attack_graph" in stage_ids
+    assert "remediation_optimization" in stage_ids
+    assert "detection_coverage" in stage_ids
+    assert "evidence_manifest" in stage_ids
+    # Scenario 1 has 0 IAM identities and no telemetry fixture
+    assert any(
+        ev["stageId"] == "iam_analysis" and ev["status"] == "NOT_APPLICABLE" for ev in events
+    )
+    assert any(
+        ev["stageId"] == "detection_coverage" and ev["status"] == "NOT_EVALUATED" for ev in events
+    )

@@ -1,5 +1,26 @@
 import type { AnalysisBundle, PreflightResult } from "../shared/types/reportSchema";
 
+export type AnalysisStageStatus =
+  | "PENDING"
+  | "RUNNING"
+  | "COMPLETED"
+  | "NOT_APPLICABLE"
+  | "NOT_EVALUATED"
+  | "FAILED";
+
+export interface PipelineStageEvent {
+  stageId: string;
+  order: number;
+  label: string;
+  status: AnalysisStageStatus;
+  startedAtIso?: string;
+  finishedAtIso?: string;
+  durationMs?: number;
+  summary?: string;
+  metrics?: Record<string, string | number | boolean>;
+  error?: string;
+}
+
 export type WorkerRequest =
   | {
       id: string;
@@ -27,6 +48,11 @@ export type WorkerRequest =
     };
 
 export type WorkerResponse =
+  | {
+      id: string;
+      type: "STAGE_EVENT";
+      event: PipelineStageEvent;
+    }
   | {
       id: string;
       type: "READY";

@@ -2,6 +2,9 @@ import { describe, expect, it, beforeEach } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { App } from "../App";
 import { useBlastGraphStore } from "../app/store";
+import { StagePipelinePanel } from "../shared/components/StagePipelinePanel";
+import { buildStandaloneHtmlReport } from "../shared/utils/htmlReportExport";
+import { computeBlastRadiusCone, computeChokePoints } from "../shared/utils/graphIntelligence";
 import { encodeCanonicalJcs, verifyCloudReportImport } from "../shared/utils/reportVerification";
 import type { ReportDocument } from "../shared/types/reportSchema";
 
@@ -228,6 +231,12 @@ describe("BlastGraph Security Workbench", () => {
       activeView: "intake",
       bundle: null,
       simulatedBundle: null,
+      rawPlanBytes: null,
+      telemetryName: null,
+      telemetryFixture: null,
+      pipelineStages: [],
+      toasts: [],
+      recentRuns: [],
       importedHashStatus: "NONE",
       importedStatusNote: null,
     });
@@ -457,5 +466,93 @@ describe("BlastGraph Security Workbench", () => {
     expect(
       within(inspector).getByText("/resource_changes/1/change/after/metadata_options")
     ).toBeInTheDocument();
+  });
+
+  it("mounts EvidenceInspector in Remediation Simulator, shows operational impact, and toggles Accessible Table", async () => {
+    const encoder = new TextEncoder();
+    const doc = makeSampleReport("Path Finding");
+    const reportBytes = encoder.encode(JSON.stringify(doc));
+
+    await act(async () => {
+      await useBlastGraphStore.getState().importCloudReport(reportBytes, null);
+      useBlastGraphStore.getState().setActiveView("remediation");
+      useBlastGraphStore.getState().setViewMode("simulated");
+      useBlastGraphStore.getState().selectEdge("edge:internet->db");
+      useBlastGraphStore.getState().setInspectorTab("why");
+    });
+
+    const { rerender } = render(<App />);
+    // UI-05: Imported report read-only simulation explanation & operational impact present
+    expect(screen.getByText(/Read-Only Imported Report/i)).toBeInTheDocument();
+    expect(screen.getByText(/Operational Impact:/i)).toBeInTheDocument();
+
+    // UI-01: EvidenceInspector mounted inside Remediation Simulator and updates on edge click
+    const inspector = screen.getByLabelText("Evidence Inspector");
+    expect(within(inspector).getByText("edge:internet->db")).toBeInTheDocument();
+    expect(within(inspector).getByText(/Simulated Remediation Proof/i)).toBeInTheDocument();
+
+    // Graph Accessible Table toggle displays modeled nodes & edges cleanly
+    const tableTab = screen.getByRole("tab", { name: /Accessible Table/i });
+    fireEvent.click(tableTab);
+    rerender(<App />);
+    expect(screen.getByText(/Modeled Graph Nodes/i)).toBeInTheDocument();
+    expect(screen.getByText("aws_db_instance.core")).toBeInTheDocument();
+  });
+
+  it("renders authentic StagePipelinePanel disclosures, loads synthetic telemetry, and sanitizes HTML report exports", async () => {
+    const encoder = new TextEncoder();
+    const doc = makeSampleReport("<script>alert('xss')</script> Hostile Title");
+    const verified = await verifyCloudReportImport(encoder.encode(JSON.stringify(doc)), null);
+    const html = buildStandaloneHtmlReport(verified.bundle, "demo<plan>.json", "UNVERIFIED_NO_MANIFEST");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;");
+    expect(html).toContain("SIMULATION ONLY");
+
+    await act(async () => {
+      await useBlastGraphStore.getState().setTelemetryFixture("tel.json", {
+        cloudtrail_trails: [{ name: "t", management_events: true }],
+      });
+    });
+    expect(useBlastGraphStore.getState().telemetryName).toBe("tel.json");
+
+    render(
+      <StagePipelinePanel
+        stages={[
+          {
+            stageId: "input_validation",
+            order: 2,
+            label: "Input Validation",
+            status: "COMPLETED",
+            startedAtIso: "2026-12-08T00:00:00Z",
+            finishedAtIso: "2026-12-08T00:00:01Z",
+            durationMs: 1.234,
+            summary: "Validated Terraform format v1.2.",
+            metrics: { size_bytes: 6721 },
+          },
+        ]}
+      />
+    );
+    expect(screen.getByText("Input Validation")).toBeInTheDocument();
+    expect(screen.getByText("1.234 ms")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Toggle details for Input Validation/i }));
+    expect(screen.getByText(/size_bytes: 6721/i)).toBeInTheDocument();
+  });
+
+  it("computes Blast-Radius Cone, Choke Points, and opens Ctrl+K Command Palette", async () => {
+    const doc = makeSampleReport("Choke test");
+    const encoder = new TextEncoder();
+    const verified = await verifyCloudReportImport(encoder.encode(JSON.stringify(doc)), null);
+    useBlastGraphStore.setState({ bundle: verified.bundle, activeView: "workbench" });
+
+    const cone = computeBlastRadiusCone("internet:public", verified.bundle.report.graph.edges);
+    expect(cone.downstreamNodes.has("asset:aws_db_instance.core")).toBe(true);
+    const choke = computeChokePoints(verified.bundle.report.graph.paths);
+    expect(choke.maxEdgeCount).toBe(1);
+
+    render(<App />);
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(screen.getByRole("dialog", { name: /Command palette search/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: /Command palette search/i })).not.toBeInTheDocument();
   });
 });

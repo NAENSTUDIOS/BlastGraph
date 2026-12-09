@@ -44,8 +44,8 @@ flowchart LR
 - `src/blastgraph/` — Pure-Python `blastgraph-core` (`api.py`, `models.py`, `cli.py`, `compiler/`, `iam/`, `vpc/`, `graph/`, `remediation/`, `detection/`, `evidence/`).
 - `fixtures/` — Three synthetic Terraform plan scenarios (`scenario_1_bastion_to_rds.json`, `scenario_2_wildcard_iam_s3.json`, `scenario_3_hardened_baseline.json`).
 - `tests/` — AST boundary check, unit tests across all 7 engines, RFC 8785 parity, and SHA-256 determinism tests.
-- `web/` — Vite + React 19 + TypeScript + Tailwind v4 + Zustand + `@xyflow/react` + `elkjs` + Radix UI + bundled local Pyodide Web Worker UI.
-- `docs/` — Architecture, engine semantics, [Service Coverage Matrix](docs/SERVICE_COVERAGE_MATRIX.md), [User Guide](docs/USER_GUIDE.md), threat model, and ADRs.
+- `web/` — Vite + React 19 + TypeScript + Tailwind v4 + Zustand + `@xyflow/react` + `elkjs` + Radix UI + bundled local Pyodide Web Worker UI (with stage-by-stage progress streaming, optional telemetry JSON upload, remediation edge/node simulator inspection, toast feedback, and XSS-sanitized standalone HTML report export).
+- `docs/` — Architecture, engine semantics, [Service Coverage Matrix](docs/SERVICE_COVERAGE_MATRIX.md), [User Guide](docs/USER_GUIDE.md), [SBOM & Licenses](docs/SBOM-AND-LICENSES.md), threat model, and ADRs.
 
 ---
 
@@ -72,8 +72,17 @@ cd .\web
 npm run typecheck
 npm test
 npm run build
-npm run dev
+cd ..
+
+# 5. One-click offline browser launch & safe shutdown (PWA + Pyodide WASM)
+.\Start-BlastGraph.ps1
+.\Stop-BlastGraph.ps1
+
+# 6. Package clean offline Windows release bundle (.zip + .sha256)
+.\scripts\package_offline.ps1
 ```
+
+See [docs/OFFLINE-INSTALL.md](docs/OFFLINE-INSTALL.md) for clean air-gapped installation instructions and GitHub Pages PWA details.
 
 ---
 

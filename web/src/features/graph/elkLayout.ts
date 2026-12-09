@@ -1,4 +1,4 @@
-import ELK, { type ElkNode } from "elkjs/lib/elk.bundled.js";
+import type { ElkNode } from "elkjs/lib/elk.bundled.js";
 import type { Edge, Node } from "@xyflow/react";
 import type {
   AttackPathData,
@@ -7,8 +7,17 @@ import type {
   GraphNodeData,
 } from "../../shared/types/reportSchema";
 import type { LayerFilter, NodePosition } from "../../app/store";
+import { computeBlastRadiusCone, computeChokePoints } from "../../shared/utils/graphIntelligence";
 
-const elk = new ELK();
+let elkInstancePromise: Promise<{ layout: (g: ElkNode) => Promise<ElkNode> }> | null = null;
+async function getElk() {
+  if (!elkInstancePromise) {
+    elkInstancePromise = import("elkjs/lib/elk.bundled.js").then(
+      (mod) => new mod.default() as unknown as { layout: (g: ElkNode) => Promise<ElkNode> }
+    );
+  }
+  return elkInstancePromise;
+}
 
 export interface LayoutInput {
   nodes: GraphNodeData[];
@@ -17,10 +26,13 @@ export interface LayoutInput {
   containers: GraphContainerData[];
   paths: AttackPathData[];
   selectedPathId: string | null;
+  selectedNodeId?: string | null;
+  chokeOnly?: boolean;
   activeStepEdgeId: string | null;
   severedEdgeIds: Set<string>;
   viewMode: "current" | "simulated";
   direction: "LR" | "TB";
+  theme?: "dark" | "light";
   filters: Record<LayerFilter, boolean>;
   measuredSizes: Record<string, { width: number; height: number }>;
   frozenPositions: Record<string, NodePosition> | null;
@@ -32,8 +44,8 @@ export interface LayoutOutput {
   computedPositions: Record<string, NodePosition>;
 }
 
-const DEFAULT_NODE_WIDTH = 228;
-const DEFAULT_NODE_HEIGHT = 78;
+const DEFAULT_NODE_WIDTH = 240;
+const DEFAULT_NODE_HEIGHT = 128;
 
 function edgePassesFilter(edge: GraphEdgeData, filters: Record<LayerFilter, boolean>): boolean {
   if (!filters[edge.classification]) return false;
@@ -51,80 +63,118 @@ function edgePassesFilter(edge: GraphEdgeData, filters: Record<LayerFilter, bool
 }
 
 export async function computeBlastGraphLayout(input: LayoutInput): Promise<LayoutOutput> {
+  const isLight = input.theme === "light";
   const activePath = input.paths.find((p) => p.path_id === input.selectedPathId) ?? null;
+  const cone = computeBlastRadiusCone(input.selectedNodeId ?? null, input.edges);
+  const choke = computeChokePoints(input.paths);
+  const useConeMask = Boolean(input.selectedNodeId && cone.coneNodes.size > 0);
+
   const highlightedNodeIds = new Set(activePath?.node_ids ?? []);
   const highlightedEdgeIds = new Set(activePath?.edge_ids ?? []);
 
+  const confirmedPathNodeIds = new Set<string>();
+  for (const p of input.paths) {
+    if (p.classification === "CONFIRMED_IN_MODEL") {
+      for (const nid of p.node_ids) confirmedPathNodeIds.add(nid);
+    }
+  }
+
   const visibleEdges = input.edges.filter((e) => edgePassesFilter(e, input.filters));
 
-  // Build React Flow edges
   const flowEdges: Edge[] = visibleEdges.map((rel) => {
     const isSevered = input.viewMode === "simulated" && input.severedEdgeIds.has(rel.id);
-    const isDimmed = activePath !== null && !highlightedEdgeIds.has(rel.id);
+    const isPathDimmed = activePath !== null && !highlightedEdgeIds.has(rel.id);
+    const isConeDimmed = useConeMask && !cone.coneEdges.has(rel.id);
+    const isChokeDimmed = Boolean(input.chokeOnly) && !choke.bottleneckEdgeIds.has(rel.id);
+    const isDimmed = isPathDimmed || isConeDimmed || isChokeDimmed;
     const isActiveStep = input.activeStepEdgeId === rel.id;
+    const edgeChoke = choke.edgePathCounts.get(rel.id) ?? 0;
 
-    let stroke = "#64748B";
+    let stroke = isLight ? "#0284C7" : "#38BDF8";
     let dasharray: string | undefined = "3 5";
     let animated = false;
     let labelSuffix = "";
+    let pillText = isLight ? "#0369A1" : "#7DD3FC";
+    let pillBg = isLight ? "#F0F9FF" : "#070B14";
 
     if (isSevered) {
-      stroke = "#10B981";
+      stroke = isLight ? "#059669" : "#10B981";
       dasharray = "6 4";
       animated = false;
-      labelSuffix = " [SIMULATED_BLOCKED]";
+      labelSuffix = " · BLOCKED";
+      pillText = isLight ? "#065F46" : "#6EE7B7";
+      pillBg = isLight ? "#ECFDF5" : "#062019";
     } else if (rel.classification === "CONFIRMED_IN_MODEL") {
-      stroke = "#EF4444";
+      stroke = isLight ? "#E11D48" : "#F43F5E";
       dasharray = undefined;
       animated = !isDimmed;
+      pillText = isLight ? "#9F1239" : "#FDA4AF";
+      pillBg = isLight ? "#FFF1F2" : "#1A0910";
     } else if (rel.classification === "POTENTIAL") {
-      stroke = "#F59E0B";
+      stroke = isLight ? "#D97706" : "#F59E0B";
       dasharray = "6 4";
+      pillText = isLight ? "#92400E" : "#FCD34D";
+      pillBg = isLight ? "#FFFBEB" : "#1B1206";
     } else {
-      stroke = "#64748B";
-      dasharray = "3 5";
+      labelSuffix = " · INDET";
     }
 
     const baseLabel = rel.action
       ? rel.action
       : rel.port
-        ? `${rel.protocol ?? "tcp"}/${rel.port}`
+        ? `${(rel.protocol ?? "tcp").toUpperCase()} ${rel.port}`
         : rel.relation_type;
+    const chokeTag = !isSevered && edgeChoke >= 2 ? ` ×${edgeChoke}` : "";
 
     return {
       id: rel.id,
       source: rel.source_id,
       target: rel.target_id,
       type: "smoothstep",
+      pathOptions: { borderRadius: 8 },
       animated,
-      label: `${baseLabel}${labelSuffix}`,
+      label: `${baseLabel}${labelSuffix}${chokeTag}`,
       style: {
         stroke,
-        strokeWidth: isActiveStep ? 3.5 : isDimmed ? 1.25 : 2.2,
+        strokeWidth: isActiveStep ? 3.5 : rel.classification === "CONFIRMED_IN_MODEL" ? 2.5 : 2,
         strokeDasharray: dasharray,
         opacity: isDimmed ? 0.22 : 1,
       },
       labelStyle: {
-        fill: isSevered ? "#10B981" : "#e2e8f0",
-        fontSize: 11,
-        fontWeight: isActiveStep ? 700 : 500,
+        fill: pillText,
+        fontSize: 10,
+        fontWeight: isActiveStep ? 700 : 600,
         fontFamily: "JetBrains Mono, monospace",
       },
       labelBgStyle: {
-        fill: "#0f172a",
-        fillOpacity: isDimmed ? 0.35 : 0.88,
+        fill: pillBg,
+        fillOpacity: isDimmed ? 0.35 : 0.96,
+        stroke,
+        strokeOpacity: 0.4,
+        strokeWidth: 1,
       },
+      labelBgPadding: [6, 3] as [number, number],
+      labelBgBorderRadius: 4,
       data: { rel, isSevered },
     };
   });
 
-  // If positions are frozen (diff simulation), reuse exact positions cleanly
   if (input.frozenPositions) {
+    const frozenContainerDims: Record<string, { x: number; y: number; width: number; height: number }> = {};
+    for (const [id, pos] of Object.entries(input.frozenPositions)) {
+      if ((id.startsWith("vpc:") || id.startsWith("subnet:")) && pos.width && pos.height) {
+        frozenContainerDims[id] = { x: pos.x, y: pos.y, width: pos.width, height: pos.height };
+      }
+    }
     const flowNodes = buildFlowNodesFromPositions(
       input,
       input.frozenPositions,
       highlightedNodeIds,
-      activePath !== null
+      confirmedPathNodeIds,
+      activePath !== null,
+      cone.coneNodes,
+      choke.nodePathCounts,
+      frozenContainerDims,
     );
     return {
       nodes: flowNodes,
@@ -133,20 +183,23 @@ export async function computeBlastGraphLayout(input: LayoutInput): Promise<Layou
     };
   }
 
-  // Construct ELK hierarchical graph: VPC -> Subnet -> Node
   const vpcMap = new Map<string, ElkNode>();
   const subnetMap = new Map<string, ElkNode>();
   const topChildren: ElkNode[] = [];
+  const layerGap = input.direction === "LR" ? "120" : "84";
 
   for (const cont of input.containers) {
     if (cont.kind === "vpc") {
       const vpcElk: ElkNode = {
         id: cont.id,
         layoutOptions: {
-          "elk.padding": "[top=44,left=22,bottom=22,right=22]",
+          "elk.padding": "[top=54,left=28,bottom=28,right=28]",
           "elk.algorithm": "layered",
           "elk.direction": input.direction === "LR" ? "RIGHT" : "DOWN",
-          "elk.spacing.nodeNode": "34",
+          "elk.spacing.nodeNode": "48",
+          "elk.layered.spacing.nodeNodeBetweenLayers": layerGap,
+          "elk.layered.spacing.edgeNodeBetweenLayers": "36",
+          "elk.spacing.edgeLabel": "16",
         },
         children: [],
       };
@@ -160,10 +213,13 @@ export async function computeBlastGraphLayout(input: LayoutInput): Promise<Layou
       const subElk: ElkNode = {
         id: cont.id,
         layoutOptions: {
-          "elk.padding": "[top=36,left=18,bottom=18,right=18]",
+          "elk.padding": "[top=48,left=24,bottom=24,right=24]",
           "elk.algorithm": "layered",
           "elk.direction": input.direction === "LR" ? "RIGHT" : "DOWN",
-          "elk.spacing.nodeNode": "28",
+          "elk.spacing.nodeNode": "48",
+          "elk.layered.spacing.nodeNodeBetweenLayers": layerGap,
+          "elk.layered.spacing.edgeNodeBetweenLayers": "36",
+          "elk.spacing.edgeLabel": "16",
         },
         children: [],
       };
@@ -194,15 +250,14 @@ export async function computeBlastGraphLayout(input: LayoutInput): Promise<Layou
     }
   }
 
-  // Filter out empty subnets/VPCs to keep canvas clean
   const nonEmptyTopChildren = topChildren.filter((child) => {
     if (child.id.startsWith("vpc:")) {
       const hasChildren = (child.children ?? []).some(
-        (sub) => !sub.id.startsWith("subnet:") || (sub.children?.length ?? 0) > 0
+        (sub) => !sub.id.startsWith("subnet:") || (sub.children?.length ?? 0) > 0,
       );
       if (hasChildren && child.children) {
         child.children = child.children.filter(
-          (sub) => !sub.id.startsWith("subnet:") || (sub.children?.length ?? 0) > 0
+          (sub) => !sub.id.startsWith("subnet:") || (sub.children?.length ?? 0) > 0,
         );
       }
       return hasChildren;
@@ -228,14 +283,17 @@ export async function computeBlastGraphLayout(input: LayoutInput): Promise<Layou
       "elk.algorithm": "layered",
       "elk.direction": input.direction === "LR" ? "RIGHT" : "DOWN",
       "elk.hierarchyHandling": "INCLUDE_CHILDREN",
-      "elk.spacing.nodeNode": "42",
-      "elk.layered.spacing.nodeNodeBetweenLayers": "64",
+      "elk.spacing.nodeNode": "48",
+      "elk.layered.spacing.nodeNodeBetweenLayers": layerGap,
+      "elk.layered.spacing.edgeNodeBetweenLayers": "36",
+      "elk.spacing.edgeLabel": "16",
       "elk.edgeRouting": "ORTHOGONAL",
     },
     children: nonEmptyTopChildren,
     edges: elkEdges,
   };
 
+  const elk = await getElk();
   const laidOut = await elk.layout(rootGraph);
   const positions: Record<string, NodePosition> = {};
   const containerDims: Record<string, { x: number; y: number; width: number; height: number }> = {};
@@ -244,14 +302,13 @@ export async function computeBlastGraphLayout(input: LayoutInput): Promise<Layou
     if (elkNode.id !== "root") {
       const x = elkNode.x ?? 0;
       const y = elkNode.y ?? 0;
-      positions[elkNode.id] = { x, y };
       if (elkNode.id.startsWith("vpc:") || elkNode.id.startsWith("subnet:")) {
-        containerDims[elkNode.id] = {
-          x,
-          y,
-          width: elkNode.width ?? 320,
-          height: elkNode.height ?? 200,
-        };
+        const width = Math.max(elkNode.width ?? 340, elkNode.id.startsWith("subnet:") ? 340 : 540);
+        const height = elkNode.height ?? 210;
+        positions[elkNode.id] = { x, y, width, height };
+        containerDims[elkNode.id] = { x, y, width, height };
+      } else {
+        positions[elkNode.id] = { x, y };
       }
     }
     for (const ch of elkNode.children ?? []) {
@@ -264,8 +321,11 @@ export async function computeBlastGraphLayout(input: LayoutInput): Promise<Layou
     input,
     positions,
     highlightedNodeIds,
+    confirmedPathNodeIds,
     activePath !== null,
-    containerDims
+    cone.coneNodes,
+    choke.nodePathCounts,
+    containerDims,
   );
 
   return {
@@ -279,8 +339,11 @@ function buildFlowNodesFromPositions(
   input: LayoutInput,
   positions: Record<string, NodePosition>,
   highlightedNodeIds: Set<string>,
+  confirmedPathNodeIds: Set<string>,
   hasPathSelection: boolean,
-  containerDims?: Record<string, { x: number; y: number; width: number; height: number }>
+  coneNodeIds: Set<string>,
+  nodePathCounts: Map<string, number>,
+  containerDims?: Record<string, { x: number; y: number; width: number; height: number }>,
 ): Node[] {
   const flowNodes: Node[] = [];
   const usedSubnets = new Set(input.nodes.map((n) => n.subnet_id).filter(Boolean));
@@ -294,7 +357,7 @@ function buildFlowNodesFromPositions(
         id: cont.id,
         type: "vpcFrame",
         position: pos,
-        style: dim ? { width: dim.width, height: dim.height } : { width: 520, height: 320 },
+        style: dim ? { width: dim.width, height: dim.height } : { width: 540, height: 340 },
         draggable: false,
         selectable: false,
         data: { container: cont },
@@ -314,7 +377,7 @@ function buildFlowNodesFromPositions(
         position: pos,
         parentId: hasVpcParent ? cont.parent_id! : undefined,
         extent: hasVpcParent ? "parent" : undefined,
-        style: dim ? { width: dim.width, height: dim.height } : { width: 280, height: 180 },
+        style: dim ? { width: dim.width, height: dim.height } : { width: 300, height: 190 },
         draggable: false,
         selectable: false,
         data: { container: cont },
@@ -323,6 +386,7 @@ function buildFlowNodesFromPositions(
     }
   }
 
+  const hasCone = coneNodeIds.size > 0;
   for (const n of input.nodes) {
     const pos = positions[n.id] ?? { x: 0, y: 0 };
     const parentId = n.subnet_id
@@ -330,7 +394,9 @@ function buildFlowNodesFromPositions(
       : n.vpc_id
         ? `vpc:${n.vpc_id}`
         : undefined;
-    const isDimmed = hasPathSelection && !highlightedNodeIds.has(n.id);
+    const isDimmed =
+      (hasPathSelection && !highlightedNodeIds.has(n.id)) ||
+      (hasCone && !coneNodeIds.has(n.id));
 
     flowNodes.push({
       id: n.id,
@@ -341,7 +407,11 @@ function buildFlowNodesFromPositions(
       data: {
         node: n,
         isDimmed,
-        isHighlighted: hasPathSelection && highlightedNodeIds.has(n.id),
+        isHighlighted:
+          (hasPathSelection && highlightedNodeIds.has(n.id)) ||
+          (hasCone && coneNodeIds.has(n.id)),
+        isOnConfirmedPath: confirmedPathNodeIds.has(n.id),
+        chokeCount: nodePathCounts.get(n.id) ?? 0,
       },
       zIndex: 2,
     });

@@ -6,10 +6,7 @@ export function App() {
   const activeView = useBlastGraphStore((s) => s.activeView);
   const bundle = useBlastGraphStore((s) => s.bundle);
 
-  if (activeView === "intake" || !bundle) {
-    return <IntakeScreen />;
-  }
-  return <WorkbenchShell />;
+  return activeView === "intake" || !bundle ? <IntakeScreen /> : <WorkbenchShell />;
 }
 
 export default App;

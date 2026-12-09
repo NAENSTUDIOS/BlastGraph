@@ -1,10 +1,11 @@
 import type { AnalysisBundle, PreflightResult } from "../shared/types/reportSchema";
-import type { WorkerRequest, WorkerResponse } from "./protocol";
+import type { PipelineStageEvent, WorkerRequest, WorkerResponse } from "./protocol";
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (err: Error & { code?: string }) => void;
   timeoutId: ReturnType<typeof setTimeout>;
+  onStageEvent?: (event: PipelineStageEvent) => void;
 }
 
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -24,6 +25,10 @@ export class PyodideWorkerClient {
         const msg = event.data;
         const entry = this.pending.get(msg.id);
         if (!entry) return;
+        if (msg.type === "STAGE_EVENT") {
+          entry.onStageEvent?.(msg.event);
+          return;
+        }
         clearTimeout(entry.timeoutId);
         this.pending.delete(msg.id);
         if (msg.type === "ERROR") {
@@ -51,7 +56,8 @@ export class PyodideWorkerClient {
 
   private enqueue<T extends WorkerResponse>(
     buildReq: (id: string) => WorkerRequest,
-    timeoutMs = DEFAULT_TIMEOUT_MS
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    onStageEvent?: (event: PipelineStageEvent) => void
   ): Promise<T> {
     const task = this.queue.then(
       () =>
@@ -72,6 +78,7 @@ export class PyodideWorkerClient {
             resolve: (val) => resolve(val as T),
             reject,
             timeoutId,
+            onStageEvent,
           });
           worker.postMessage(buildReq(id));
         })
@@ -83,56 +90,74 @@ export class PyodideWorkerClient {
     return task;
   }
 
-  async initEngine(baseUrl: string): Promise<{ coreVersion: string; pythonVersion: string }> {
+  async initEngine(
+    baseUrl: string,
+    onStageEvent?: (event: PipelineStageEvent) => void
+  ): Promise<{ coreVersion: string; pythonVersion: string }> {
     const res = await this.enqueue<{
       id: string;
       type: "READY";
       coreVersion: string;
       pythonVersion: string;
-    }>((id) => ({ id, type: "INIT_ENGINE", baseUrl }), 60000);
+    }>((id) => ({ id, type: "INIT_ENGINE", baseUrl }), 60000, onStageEvent);
     return { coreVersion: res.coreVersion, pythonVersion: res.pythonVersion };
   }
 
   async preflightPlan(
     rawBytes: Uint8Array,
-    config?: Record<string, unknown>
+    config?: Record<string, unknown>,
+    onStageEvent?: (event: PipelineStageEvent) => void
   ): Promise<PreflightResult> {
     const res = await this.enqueue<{
       id: string;
       type: "PREFLIGHT_RESULT";
       payload: PreflightResult;
-    }>((id) => ({ id, type: "PREFLIGHT_PLAN", rawBytes, config }));
+    }>(
+      (id) => ({ id, type: "PREFLIGHT_PLAN", rawBytes, config }),
+      DEFAULT_TIMEOUT_MS,
+      onStageEvent
+    );
     return res.payload;
   }
 
   async analyzePlan(
     rawBytes: Uint8Array,
-    config?: Record<string, unknown>
+    config?: Record<string, unknown>,
+    onStageEvent?: (event: PipelineStageEvent) => void
   ): Promise<AnalysisBundle> {
     const res = await this.enqueue<{
       id: string;
       type: "ANALYSIS_RESULT";
       payload: AnalysisBundle;
-    }>((id) => ({ id, type: "ANALYZE_PLAN", rawBytes, config }));
+    }>(
+      (id) => ({ id, type: "ANALYZE_PLAN", rawBytes, config }),
+      DEFAULT_TIMEOUT_MS,
+      onStageEvent
+    );
     return res.payload;
   }
 
   async simulateRemediation(
     rawBytes: Uint8Array,
     selectedControlIds: string[],
-    config?: Record<string, unknown>
+    config?: Record<string, unknown>,
+    onStageEvent?: (event: PipelineStageEvent) => void
   ): Promise<AnalysisBundle> {
     const res = await this.enqueue<{
       id: string;
       type: "ANALYSIS_RESULT";
       payload: AnalysisBundle;
-    }>((id) => ({
-      id,
-      type: "SIMULATE_REMEDIATION",
-      rawBytes,
-      selectedControlIds,
-      config,
-    }));
+    }>(
+      (id) => ({
+        id,
+        type: "SIMULATE_REMEDIATION",
+        rawBytes,
+        selectedControlIds,
+        config,
+      }),
+      DEFAULT_TIMEOUT_MS,
+      onStageEvent
+    );
     return res.payload;
   }
 

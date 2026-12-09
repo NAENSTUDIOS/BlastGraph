@@ -46,6 +46,10 @@ Thumbs.db
 !*.tfvars.example
 !*.tfvars.sample
 
-# Logs
+# Logs and local runtime
 *.log
 *.log.*
+.blastgraph-core.pid
+.blastgraph-core-runtime/
+.venv_clean/
+clean_out/

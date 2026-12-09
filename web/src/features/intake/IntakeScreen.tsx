@@ -1,16 +1,21 @@
 import { useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   FileJson,
+  History,
   Lock,
   Moon,
   PlayCircle,
   Shield,
   Sun,
+  Trash2,
   Upload,
 } from "lucide-react";
 import { useBlastGraphStore } from "../../app/store";
+import { StagePipelinePanel } from "../../shared/components/StagePipelinePanel";
+import { ToastHost } from "../../shared/components/ToastHost";
 
 const MAX_CLIENT_BYTES = 5 * 1024 * 1024;
 
@@ -35,6 +40,29 @@ const DEMO_SCENARIOS = [
   },
 ];
 
+const SAMPLE_SYNTHETIC_TELEMETRY: Record<string, unknown> = {
+  cloudtrail_trails: [
+    {
+      name: "synthetic-org-trail",
+      management_events: true,
+      read_write_type: "All",
+      data_events_s3: false,
+    },
+  ],
+  vpc_flow_logs: [
+    {
+      name: "synthetic-vpc-flow",
+      enabled: true,
+      traffic_type: "ALL",
+    },
+  ],
+  required_fields_logged: ["userIdentity", "sourceIPAddress", "eventTime", "srcaddr", "dstport"],
+  detection_rules: [
+    { rule_id: "DET-IAM-ASSUME", matches_actions: ["sts:AssumeRole"], status: "ACTIVE" },
+    { rule_id: "DET-NET-SSH", matches_actions: ["tcp/22"], status: "ACTIVE" },
+  ],
+};
+
 export function IntakeScreen() {
   const theme = useBlastGraphStore((s) => s.theme);
   const toggleTheme = useBlastGraphStore((s) => s.toggleTheme);
@@ -46,30 +74,76 @@ export function IntakeScreen() {
   const preflight = useBlastGraphStore((s) => s.preflight);
   const rawPlanBytes = useBlastGraphStore((s) => s.rawPlanBytes);
   const artifactName = useBlastGraphStore((s) => s.artifactName);
+  const telemetryName = useBlastGraphStore((s) => s.telemetryName);
+  const pipelineStages = useBlastGraphStore((s) => s.pipelineStages);
+  const recentRuns = useBlastGraphStore((s) => s.recentRuns);
 
   const loadDemoScenario = useBlastGraphStore((s) => s.loadDemoScenario);
   const runPreflightForBytes = useBlastGraphStore((s) => s.runPreflightForBytes);
   const analyzeRawBytes = useBlastGraphStore((s) => s.analyzeRawBytes);
   const importCloudReport = useBlastGraphStore((s) => s.importCloudReport);
+  const setTelemetryFixture = useBlastGraphStore((s) => s.setTelemetryFixture);
+  const clearTelemetryFixture = useBlastGraphStore((s) => s.clearTelemetryFixture);
+  const reopenRecentRun = useBlastGraphStore((s) => s.reopenRecentRun);
+  const pushToast = useBlastGraphStore((s) => s.pushToast);
   const clearError = useBlastGraphStore((s) => s.clearError);
 
   const planInputRef = useRef<HTMLInputElement>(null);
-  const reportInputRef = useRef<HTMLInputElement>(null);
-  const manifestInputRef = useRef<HTMLInputElement>(null);
+  const telemetryInputRef = useRef<HTMLInputElement>(null);
   const [selectedReportFile, setSelectedReportFile] = useState<File | null>(null);
   const [selectedManifestFile, setSelectedManifestFile] = useState<File | null>(null);
   const [localMsg, setLocalMsg] = useState<string | null>(null);
+  const [isDraggingPlan, setIsDraggingPlan] = useState(false);
 
   async function handlePlanFile(file: File | undefined) {
     if (!file) return;
     clearError();
     setLocalMsg(null);
+    if (!file.name.toLowerCase().endsWith(".json") && file.type && !file.type.includes("json")) {
+      const msg = `Unsupported file '${file.name}'. Upload a saved Terraform JSON plan (.json).`;
+      setLocalMsg(msg);
+      pushToast(msg, "error");
+      return;
+    }
+    if (file.size === 0) {
+      const msg = `File '${file.name}' is empty (0 bytes).`;
+      setLocalMsg(msg);
+      pushToast(msg, "error");
+      return;
+    }
     if (file.size > MAX_CLIENT_BYTES) {
-      setLocalMsg(`File '${file.name}' (${file.size} bytes) exceeds 5 MiB offline safety cap.`);
+      const msg = `File '${file.name}' (${file.size} bytes) exceeds 5 MiB offline safety cap.`;
+      setLocalMsg(msg);
+      pushToast(msg, "error");
       return;
     }
     const buf = new Uint8Array(await file.arrayBuffer());
     await runPreflightForBytes(file.name, buf);
+  }
+
+  async function handleTelemetryFile(file: File | undefined) {
+    if (!file) return;
+    clearError();
+    setLocalMsg(null);
+    if (file.size > MAX_CLIENT_BYTES) {
+      const msg = `Telemetry file '${file.name}' exceeds 5 MiB cap.`;
+      setLocalMsg(msg);
+      pushToast(msg, "error");
+      return;
+    }
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Telemetry JSON must be an object containing cloudtrail_trails / vpc_flow_logs.");
+      }
+      await setTelemetryFixture(file.name, parsed as Record<string, unknown>);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? `Invalid telemetry JSON: ${err.message}` : "Invalid telemetry JSON.";
+      setLocalMsg(msg);
+      pushToast(msg, "error");
+    }
   }
 
   async function handleCloudImport() {
@@ -87,29 +161,30 @@ export function IntakeScreen() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="obsidian-canvas-grid min-h-screen text-[var(--text-primary)]">
       {/* Top Privacy & Engine Trust Bar */}
-      <header className="border-b border-slate-200 bg-white/90 px-6 py-3 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90">
+      <header className="obsidian-panel border-b px-4 py-3 backdrop-blur sm:px-6">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-md border border-cyan-500/40 bg-cyan-500/10 text-cyan-400">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-cyan-600/40 bg-cyan-500/10 text-cyan-700 dark:border-cyan-500/40 dark:text-cyan-400">
               <Shield className="h-5 w-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-bold tracking-tight">NAENSTUDIOS / BlastGraph</span>
-                <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-500">
+                <span className="rounded border border-emerald-600/30 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
                   100% OFFLINE WASM ENGINE — FILES NEVER LEAVE THIS BROWSER
                 </span>
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Deterministic Terraform Plan IAM + VPC Attack Graph &amp; Remediation Workbench
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Nexus Aurora / Obsidian Workbench · Deterministic Terraform Plan IAM + VPC Attack
+                Graph &amp; Remediation
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            <span className="rounded border border-slate-300 px-2.5 py-1 font-mono text-[11px] dark:border-slate-700">
+          <div className="flex items-center gap-2 sm:gap-3">
+            <span className="rounded border border-slate-300 px-2.5 py-1 font-mono text-[11px] text-slate-700 dark:border-slate-700 dark:text-slate-200">
               {engineStatus === "ready"
                 ? `Pyodide Py${pythonVersion} | core v${coreVersion}`
                 : engineStatus === "loading"
@@ -122,7 +197,7 @@ export function IntakeScreen() {
               type="button"
               onClick={toggleTheme}
               aria-label="Toggle Light/Dark theme"
-              className="rounded-md border border-slate-300 p-2 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="flex h-9 w-9 items-center justify-center rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
@@ -130,47 +205,75 @@ export function IntakeScreen() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl space-y-8 px-6 py-8">
+      <ToastHost />
+
+      <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
         {(engineError || localMsg) && (
           <div
             role="alert"
-            className="flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-400"
+            className="flex items-center justify-between gap-3 rounded-lg border border-rose-600/40 bg-rose-50 px-4 py-3 text-xs text-rose-900 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-200"
           >
             <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
               <span>{engineError || localMsg}</span>
             </div>
-            <button type="button" onClick={() => { clearError(); setLocalMsg(null); }} className="underline">
+            <button
+              type="button"
+              onClick={() => {
+                clearError();
+                setLocalMsg(null);
+              }}
+              className="shrink-0 rounded px-2 py-1 font-semibold underline hover:bg-rose-500/10"
+            >
               Dismiss
             </button>
           </div>
         )}
 
         {/* Guided 5-Step Workflow & Privacy Contract */}
-        <section className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-slate-800 dark:text-slate-100">
-              Workflow: <span className="font-normal text-slate-500 dark:text-slate-400">1. Save Terraform JSON plan → 2. Offline preflight &amp; redaction → 3. Explore attack graph &amp; evidence → 4. Simulate remediation → 5. Verify manifest</span>
+        <section className="obsidian-panel rounded-lg border p-4">
+          <div className="flex flex-col gap-2 text-xs">
+            <span className="font-semibold text-slate-900 dark:text-slate-100">
+              Workflow:{" "}
+              <span className="font-normal text-slate-600 dark:text-slate-300">
+                1. Save Terraform JSON plan → 2. Offline preflight &amp; redaction → 3. Watch live
+                stages → 4. Inspect paths &amp; remediation → 5. Verify &amp; export
+              </span>
             </span>
-            <code className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-cyan-600 dark:border-slate-800 dark:bg-slate-950 dark:text-cyan-400">
-              terraform plan -out=tfplan &amp;&amp; terraform show -json tfplan &gt; plan.json
-            </code>
+            <div>
+              <code className="inline-block max-w-full rounded border border-slate-300 bg-slate-100 px-2.5 py-1 font-mono text-[11px] break-all text-cyan-800 dark:border-slate-800 dark:bg-slate-950 dark:text-cyan-300">
+                terraform plan -out=tfplan &amp;&amp; terraform show -json tfplan &gt; plan.json
+              </code>
+            </div>
           </div>
-          <p className="mt-2 flex items-start gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+          <p className="mt-2.5 flex items-start gap-1.5 text-xs text-amber-800 dark:text-amber-300">
             <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>
-              Terraform saved plans may contain secrets. Automated redaction scrubs marked and common secret keys before analysis, but is non-exhaustive—review plan contents beforehand.
+              Terraform saved plans may contain secrets. Automated redaction scrubs marked and
+              common secret keys before analysis, but is non-exhaustive—review plan contents
+              beforehand.
             </span>
           </p>
         </section>
 
-        {/* 10-Second Portfolio Demo Scenarios */}
+        {/* Live Execution Pipeline Progress (Authentic Worker Stages Only) */}
+        {pipelineStages.length > 0 && (
+          <StagePipelinePanel
+            stages={pipelineStages}
+            title="Live File Processing & Engine Execution Pipeline"
+            subtitle="Watch each stage run locally inside the Pyodide Web Worker with measured timings and actual item counts."
+          />
+        )}
+
+        {/* 1-Click Curated Attack Graph Scenarios */}
         <section>
-          <div className="mb-3 flex items-center justify-between">
-            <h1 className="text-sm font-bold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h1 className="text-sm font-bold tracking-wider text-slate-700 uppercase dark:text-slate-300">
               1-Click Curated Attack Graph Scenarios
             </h1>
-            <span className="font-mono text-xs text-slate-500">OFFLINE / SIMULATED MODES ONLY</span>
+            <span className="font-mono text-xs text-slate-600 dark:text-slate-400">
+              OFFLINE / SIMULATED MODES ONLY
+            </span>
           </div>
 
           <div className="grid gap-4 md:grid-cols-3">
@@ -180,18 +283,20 @@ export function IntakeScreen() {
                 type="button"
                 disabled={busy}
                 onClick={() => loadDemoScenario(sc.file, sc.title)}
-                className="group flex flex-col justify-between rounded-lg border border-slate-200 bg-white p-4 text-left transition hover:border-cyan-500/60 hover:shadow-md disabled:opacity-60 dark:border-slate-800 dark:bg-slate-900"
+                className="group flex flex-col justify-between rounded-lg border border-slate-300 bg-white p-4 text-left transition hover:border-cyan-600 hover:shadow-md disabled:opacity-60 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-cyan-500/60"
               >
                 <div>
-                  <span className="rounded bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-500">
+                  <span className="rounded bg-cyan-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-800 dark:text-cyan-300">
                     {sc.badge}
                   </span>
-                  <h2 className="mt-2.5 text-sm font-bold group-hover:text-cyan-400">{sc.title}</h2>
-                  <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  <h2 className="mt-2.5 text-sm font-bold text-slate-900 group-hover:text-cyan-700 dark:text-slate-100 dark:group-hover:text-cyan-300">
+                    {sc.title}
+                  </h2>
+                  <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                     {sc.subtitle}
                   </p>
                 </div>
-                <div className="mt-4 flex items-center gap-1.5 text-xs font-semibold text-cyan-500">
+                <div className="mt-4 flex items-center gap-1.5 text-xs font-semibold text-cyan-700 dark:text-cyan-400">
                   <PlayCircle className="h-4 w-4" />
                   <span>{busy ? "Analyzing in WASM..." : "Launch in Workbench"}</span>
                 </div>
@@ -200,64 +305,148 @@ export function IntakeScreen() {
           </div>
         </section>
 
-        {/* Dropzone + Cloud Report Import */}
+        {/* Dropzone + Telemetry + Cloud Report Import */}
         <section className="grid gap-6 lg:grid-cols-2">
-          {/* Local Terraform Plan Dropzone */}
-          <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center gap-2">
-              <FileJson className="h-4 w-4 text-cyan-400" />
-              <h2 className="text-sm font-bold">Analyze Local Terraform Plan JSON</h2>
+          {/* Local Terraform Plan Dropzone & Telemetry */}
+          <div className="space-y-4 rounded-lg border border-slate-300 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <div>
+              <div className="flex items-center gap-2">
+                <FileJson className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+                <h2 className="text-sm font-bold">Analyze Local Terraform Plan JSON</h2>
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                Max 5 MiB. Duplicate JSON keys rejected; sensitive attributes redacted before graph
+                construction.
+              </p>
             </div>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Max 5 MiB. Duplicate JSON keys rejected; sensitive attributes redacted before graph construction.
-            </p>
 
             <div
-              onDragOver={(e) => e.preventDefault()}
+              role="region"
+              aria-label="Terraform plan JSON dropzone"
+              onDragEnter={(e) => {
+                e.preventDefault();
+                setIsDraggingPlan(true);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingPlan(true);
+              }}
+              onDragLeave={() => setIsDraggingPlan(false)}
               onDrop={(e) => {
                 e.preventDefault();
+                setIsDraggingPlan(false);
                 handlePlanFile(e.dataTransfer.files[0]);
               }}
-              className="mt-4 flex flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50 p-6 text-center dark:border-slate-700 dark:bg-slate-950"
+              className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed p-6 text-center transition ${
+                isDraggingPlan
+                  ? "border-cyan-500 bg-cyan-50 dark:bg-cyan-950/30"
+                  : "border-slate-300 bg-slate-50 dark:border-slate-700 dark:bg-slate-950"
+              }`}
             >
-              <Upload className="h-6 w-6 text-slate-400" />
-              <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
-                Drop saved <code className="text-cyan-400">plan.json</code> here or browse locally
+              <Upload
+                className={`h-6 w-6 ${
+                  isDraggingPlan ? "text-cyan-600 dark:text-cyan-400" : "text-slate-500 dark:text-slate-400"
+                }`}
+              />
+              <p className="mt-2 text-xs text-slate-700 dark:text-slate-200">
+                {isDraggingPlan
+                  ? "Release to run offline preflight validation"
+                  : "Drop saved plan.json here or browse locally"}
               </p>
               <input
+                id="plan-file-input"
                 ref={planInputRef}
                 type="file"
+                aria-label="Choose local Terraform plan.json file"
                 accept=".json,application/json"
                 onChange={(e) => handlePlanFile(e.target.files?.[0])}
-                className="hidden"
+                className="sr-only"
               />
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => planInputRef.current?.click()}
-                className="mt-3 rounded-md bg-cyan-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-cyan-500"
+                className="mt-3 min-h-[36px] rounded-md bg-cyan-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-cyan-600 disabled:opacity-60 dark:bg-cyan-600 dark:hover:bg-cyan-500"
               >
                 Choose Local plan.json
               </button>
             </div>
 
+            {/* Optional Synthetic Telemetry JSON Upload (Engine 6) */}
+            <div className="rounded-md border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-950">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                  <Activity className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+                  <span>Optional Synthetic Telemetry JSON (Engine 6)</span>
+                </div>
+                {telemetryName ? (
+                  <button
+                    type="button"
+                    onClick={() => clearTelemetryFixture()}
+                    className="flex min-h-[28px] items-center gap-1 rounded border border-rose-500/40 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
+                  >
+                    <Trash2 className="h-3 w-3" /> Clear
+                  </button>
+                ) : null}
+              </div>
+              <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
+                Supply CloudTrail, VPC Flow Log, and detection rule JSON to evaluate Detection
+                Coverage; otherwise Engine 6 reports NOT_EVALUATED honestly.
+              </p>
+
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="telemetry-file-input"
+                  className="inline-flex min-h-[32px] cursor-pointer items-center rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Upload Telemetry JSON
+                </label>
+                <input
+                  id="telemetry-file-input"
+                  ref={telemetryInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={(e) => handleTelemetryFile(e.target.files?.[0])}
+                  className="sr-only"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTelemetryFixture("sample_synthetic_telemetry.json", SAMPLE_SYNTHETIC_TELEMETRY)
+                  }
+                  className="min-h-[32px] rounded border border-cyan-600/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-800 hover:bg-cyan-500/20 dark:text-cyan-300"
+                >
+                  Load Synthetic Sample Telemetry
+                </button>
+                {telemetryName && (
+                  <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+                    Active: {telemetryName}
+                  </span>
+                )}
+              </div>
+            </div>
+
             {/* Local Preflight Drawer */}
             {preflight && rawPlanBytes && (
-              <div className="mt-4 space-y-2 rounded-md border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950">
-                <div className="flex items-center justify-between font-semibold">
-                  <span className="flex items-center gap-1.5 text-emerald-400">
+              <div className="space-y-2 rounded-md border border-emerald-600/30 bg-emerald-50/70 p-3.5 text-xs dark:border-emerald-500/30 dark:bg-slate-950">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                  <span className="flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300">
                     <CheckCircle2 className="h-4 w-4" /> Preflight Passed ({artifactName})
                   </span>
-                  <span className="font-mono text-[10px] text-slate-400">
+                  <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
                     fmt {preflight.format_version} / tf {preflight.terraform_version}
                   </span>
                 </div>
-                <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
+                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] text-slate-800 dark:text-slate-200">
                   <div>Changes: {preflight.resource_changes_count}</div>
-                  <div className="text-amber-400">Redacted: {preflight.redacted_count}</div>
-                  <div className="text-slate-400">Unknown: {preflight.unknown_count}</div>
+                  <div className="text-amber-800 dark:text-amber-300">
+                    Redacted: {preflight.redacted_count}
+                  </div>
+                  <div className="text-slate-600 dark:text-slate-400">
+                    Unknown: {preflight.unknown_count}
+                  </div>
                 </div>
-                <p className="text-[11px] text-amber-400/90">
+                <p className="text-[11px] text-amber-900 dark:text-amber-300">
                   <Lock className="mr-1 inline h-3 w-3" />
                   {preflight.secret_detection_notice}
                 </p>
@@ -265,60 +454,134 @@ export function IntakeScreen() {
                   type="button"
                   disabled={busy}
                   onClick={() => analyzeRawBytes(artifactName, rawPlanBytes)}
-                  className="w-full rounded-md bg-emerald-600 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                  className="min-h-[36px] w-full rounded-md bg-emerald-700 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600 disabled:opacity-60 dark:bg-emerald-600 dark:hover:bg-emerald-500"
                 >
-                  Run Full 7-Engine Analysis
+                  {busy ? "Running 7 Engines..." : "Run Full 7-Engine Analysis"}
                 </button>
               </div>
             )}
           </div>
 
-          {/* Import BlastGraph Cloud Report */}
-          <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center gap-2">
-              <Shield className="h-4 w-4 text-emerald-400" />
-              <h2 className="text-sm font-bold">Import BlastGraph Cloud Report + Manifest</h2>
+          {/* Right Column: Import BlastGraph Cloud Report + Session History */}
+          <div className="space-y-6">
+            <div className="rounded-lg border border-slate-300 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center gap-2">
+                <Shield className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                <h2 className="text-sm font-bold">Import BlastGraph Cloud Report + Manifest</h2>
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                Verifies <code className="text-cyan-700 dark:text-cyan-300">report.json</code> bytes
+                locally via WebCrypto SHA-256 against{" "}
+                <code className="text-cyan-700 dark:text-cyan-300">manifest.json</code>.
+              </p>
+
+              <div className="mt-4 space-y-3 text-xs">
+                <div>
+                  <label
+                    htmlFor="cloud-report-input"
+                    className="block font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    1. Report File (<code>report.json</code>)
+                  </label>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <input
+                      id="cloud-report-input"
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={(e) => setSelectedReportFile(e.target.files?.[0] ?? null)}
+                      className="sr-only"
+                    />
+                    <label
+                      htmlFor="cloud-report-input"
+                      className="inline-flex min-h-[32px] cursor-pointer items-center rounded border border-slate-300 bg-slate-100 px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                    >
+                      Select report.json
+                    </label>
+                    <span className="min-w-0 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                      {selectedReportFile ? selectedReportFile.name : "No report selected"}
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="cloud-manifest-input"
+                    className="block font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    2. Optional Manifest (<code>manifest.json</code> for SHA-256 verification)
+                  </label>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <input
+                      id="cloud-manifest-input"
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={(e) => setSelectedManifestFile(e.target.files?.[0] ?? null)}
+                      className="sr-only"
+                    />
+                    <label
+                      htmlFor="cloud-manifest-input"
+                      className="inline-flex min-h-[32px] cursor-pointer items-center rounded border border-slate-300 bg-slate-100 px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                    >
+                      Select manifest.json
+                    </label>
+                    <span className="min-w-0 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                      {selectedManifestFile ? selectedManifestFile.name : "Optional manifest"}
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!selectedReportFile || busy}
+                  onClick={handleCloudImport}
+                  className={`mt-2 min-h-[36px] w-full rounded-md border py-2 font-semibold transition ${
+                    !selectedReportFile || busy
+                      ? "cursor-not-allowed border-slate-300 bg-slate-100 text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-500"
+                      : "border-cyan-600/50 bg-cyan-600 text-white hover:bg-cyan-500 dark:bg-cyan-600 dark:hover:bg-cyan-500"
+                  }`}
+                >
+                  Verify SHA-256 &amp; Open Report
+                </button>
+              </div>
             </div>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Verifies <code className="text-cyan-400">report.json</code> bytes locally via WebCrypto SHA-256
-              against <code className="text-cyan-400">manifest.json</code>.
-            </p>
 
-            <div className="mt-4 space-y-3 text-xs">
-              <div>
-                <label className="block font-medium text-slate-600 dark:text-slate-300">
-                  1. Report File (<code>report.json</code>)
-                </label>
-                <input
-                  ref={reportInputRef}
-                  type="file"
-                  accept=".json,application/json"
-                  onChange={(e) => setSelectedReportFile(e.target.files?.[0] ?? null)}
-                  className="mt-1 block w-full text-xs text-slate-400 file:mr-3 file:rounded file:border-0 file:bg-slate-800 file:px-3 file:py-1.5 file:text-xs file:text-slate-200"
-                />
+            {/* Session Analysis History */}
+            <div className="rounded-lg border border-slate-300 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+                <h2 className="text-sm font-bold">Recent Browser Session Analyses</h2>
               </div>
-
-              <div>
-                <label className="block font-medium text-slate-600 dark:text-slate-300">
-                  2. Optional Manifest (<code>manifest.json</code> for SHA-256 verification)
-                </label>
-                <input
-                  ref={manifestInputRef}
-                  type="file"
-                  accept=".json,application/json"
-                  onChange={(e) => setSelectedManifestFile(e.target.files?.[0] ?? null)}
-                  className="mt-1 block w-full text-xs text-slate-400 file:mr-3 file:rounded file:border-0 file:bg-slate-800 file:px-3 file:py-1.5 file:text-xs file:text-slate-200"
-                />
-              </div>
-
-              <button
-                type="button"
-                disabled={!selectedReportFile || busy}
-                onClick={handleCloudImport}
-                className="mt-2 w-full rounded-md border border-cyan-500/50 bg-cyan-500/15 py-2 font-semibold text-cyan-400 hover:bg-cyan-500/25 disabled:opacity-50"
-              >
-                Verify SHA-256 &amp; Open Report
-              </button>
+              {recentRuns.length === 0 ? (
+                <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">
+                  No completed analyses in this browser session yet. Launch a scenario or upload a
+                  Terraform <code className="font-mono">plan.json</code> above.
+                </p>
+              ) : (
+                <ul className="mt-3 space-y-2">
+                  {recentRuns.map((rec) => (
+                    <li key={rec.id}>
+                      <button
+                        type="button"
+                        onClick={() => reopenRecentRun(rec.id)}
+                        className="flex w-full items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs hover:border-cyan-500 dark:border-slate-800 dark:bg-slate-950"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                            {rec.name}
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                            {rec.reportSha256.slice(0, 12)} | Confirmed: {rec.confirmedCount} |
+                            Findings: {rec.totalFindings}
+                          </div>
+                        </div>
+                        <span className="shrink-0 font-semibold text-cyan-700 dark:text-cyan-400">
+                          Open
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           </div>
         </section>

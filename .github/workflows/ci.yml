@@ -82,3 +82,15 @@ jobs:
           npm run typecheck
           npm test
           npm run build
+
+      - name: Verify zero-external-URL hygiene and PWA offline bundle integrity
+        run: |
+          test -f web/dist/index.html
+          test -f web/dist/manifest.webmanifest
+          test -f web/dist/sw.js
+          test -f web/dist/pyodide/pyodide.asm.wasm
+          test -f web/dist/wheels/blastgraph_core-1.0.0-py3-none-any.whl
+          if grep -rnE "https?://(fonts|cdn|unpkg|jsdelivr|googleapis|amazonaws)" web/src web/index.html web/public; then
+            echo "Found banned external CDN/AWS URL in offline workbench"
+            exit 1
+          fi
