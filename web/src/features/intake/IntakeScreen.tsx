@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   FileJson,
+  FileText,
   History,
   Lock,
   Moon,
@@ -16,6 +17,11 @@ import {
 import { useBlastGraphStore } from "../../app/store";
 import { StagePipelinePanel } from "../../shared/components/StagePipelinePanel";
 import { ToastHost } from "../../shared/components/ToastHost";
+import {
+  inspectUploadedPdf,
+  MAX_PDF_INPUT_BYTES,
+  type PdfInspectionResult,
+} from "../../shared/utils/pdfPlanExtractor";
 
 const MAX_CLIENT_BYTES = 5 * 1024 * 1024;
 
@@ -94,13 +100,20 @@ export function IntakeScreen() {
   const [selectedManifestFile, setSelectedManifestFile] = useState<File | null>(null);
   const [localMsg, setLocalMsg] = useState<string | null>(null);
   const [isDraggingPlan, setIsDraggingPlan] = useState(false);
+  const [pdfInspection, setPdfInspection] = useState<PdfInspectionResult | null>(null);
 
   async function handlePlanFile(file: File | undefined) {
     if (!file) return;
     clearError();
     setLocalMsg(null);
-    if (!file.name.toLowerCase().endsWith(".json") && file.type && !file.type.includes("json")) {
-      const msg = `Unsupported file '${file.name}'. Upload a saved Terraform JSON plan (.json).`;
+    setPdfInspection(null);
+
+    const lowerName = file.name.toLowerCase();
+    const isPdf = lowerName.endsWith(".pdf") || file.type === "application/pdf";
+    const isJson = lowerName.endsWith(".json") || (file.type && file.type.includes("json"));
+
+    if (!isPdf && !isJson) {
+      const msg = `Unsupported file '${file.name}'. Upload a saved Terraform plan (.json) or PDF (.pdf).`;
       setLocalMsg(msg);
       pushToast(msg, "error");
       return;
@@ -111,13 +124,52 @@ export function IntakeScreen() {
       pushToast(msg, "error");
       return;
     }
-    if (file.size > MAX_CLIENT_BYTES) {
-      const msg = `File '${file.name}' (${file.size} bytes) exceeds 5 MiB offline safety cap.`;
+    const maxCap = isPdf ? MAX_PDF_INPUT_BYTES : MAX_CLIENT_BYTES;
+    if (file.size > maxCap) {
+      const msg = `File '${file.name}' (${file.size.toLocaleString()} bytes) exceeds ${isPdf ? "10 MiB" : "5 MiB"} offline safety cap.`;
       setLocalMsg(msg);
       pushToast(msg, "error");
       return;
     }
+
     const buf = new Uint8Array(await file.arrayBuffer());
+    const hasPdfMagic =
+      buf.length >= 5 &&
+      buf[0] === 0x25 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x44 &&
+      buf[3] === 0x46 &&
+      buf[4] === 0x2d;
+
+    if (isPdf || hasPdfMagic) {
+      try {
+        const res = await inspectUploadedPdf(file.name, buf);
+        setPdfInspection(res);
+        if (res.kind === "terraform_plan_json" && res.jsonBytes) {
+          pushToast(
+            `Extracted Terraform plan JSON from '${file.name}' (${res.jsonBytes.byteLength.toLocaleString()} bytes).`,
+            "success",
+          );
+          await runPreflightForBytes(file.name, res.jsonBytes);
+        } else if (res.kind === "blastgraph_report_json" && res.jsonBytes) {
+          pushToast(
+            `Detected BlastGraph report JSON inside '${file.name}'. Click "Open Extracted Report" below to inspect it.`,
+            "info",
+          );
+        } else {
+          pushToast(
+            `Inspected PDF '${file.name}' (${res.pageCount} page(s), ${res.detectedResources.length} AWS resource reference(s) scanned).`,
+            "info",
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to inspect PDF file.";
+        setLocalMsg(msg);
+        pushToast(msg, "error");
+      }
+      return;
+    }
+
     await runPreflightForBytes(file.name, buf);
   }
 
@@ -150,10 +202,30 @@ export function IntakeScreen() {
     clearError();
     setLocalMsg(null);
     if (!selectedReportFile) {
-      setLocalMsg("Select a BlastGraph report.json file first.");
+      setLocalMsg("Select a BlastGraph report.json or report .pdf file first.");
       return;
     }
-    const reportBytes = new Uint8Array(await selectedReportFile.arrayBuffer());
+    let reportBytes: Uint8Array = new Uint8Array(await selectedReportFile.arrayBuffer());
+    if (
+      selectedReportFile.name.toLowerCase().endsWith(".pdf") ||
+      (reportBytes.length >= 5 && reportBytes[0] === 0x25 && reportBytes[1] === 0x50)
+    ) {
+      try {
+        const pdfRes = await inspectUploadedPdf(selectedReportFile.name, reportBytes);
+        if (!pdfRes.jsonBytes) {
+          const msg = `PDF '${selectedReportFile.name}' did not contain an embedded BlastGraph report JSON object.`;
+          setLocalMsg(msg);
+          pushToast(msg, "error");
+          return;
+        }
+        reportBytes = pdfRes.jsonBytes;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to inspect uploaded report PDF.";
+        setLocalMsg(msg);
+        pushToast(msg, "error");
+        return;
+      }
+    }
     const manifestBytes = selectedManifestFile
       ? new Uint8Array(await selectedManifestFile.arrayBuffer())
       : null;
@@ -312,11 +384,12 @@ export function IntakeScreen() {
             <div>
               <div className="flex items-center gap-2">
                 <FileJson className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
-                <h2 className="text-sm font-bold">Analyze Local Terraform Plan JSON</h2>
+                <h2 className="text-sm font-bold">Analyze Local Terraform Plan (JSON or PDF)</h2>
               </div>
               <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
-                Max 5 MiB. Duplicate JSON keys rejected; sensitive attributes redacted before graph
-                construction.
+                Accepts <code className="font-mono">.json</code> (max 5 MiB) or{" "}
+                <code className="font-mono">.pdf</code> (max 10 MiB). Duplicate JSON keys rejected;
+                embedded Terraform JSON in PDFs runs full Engines 1–7.
               </p>
             </div>
 
@@ -350,15 +423,15 @@ export function IntakeScreen() {
               />
               <p className="mt-2 text-xs text-slate-700 dark:text-slate-200">
                 {isDraggingPlan
-                  ? "Release to run offline preflight validation"
-                  : "Drop saved plan.json here or browse locally"}
+                  ? "Release to inspect and validate file offline"
+                  : "Drop saved plan.json or Terraform .pdf here or browse locally"}
               </p>
               <input
                 id="plan-file-input"
                 ref={planInputRef}
                 type="file"
-                aria-label="Choose local Terraform plan.json file"
-                accept=".json,application/json"
+                aria-label="Choose local Terraform plan (.json or .pdf) file"
+                accept=".json,.pdf,application/json,application/pdf"
                 onChange={(e) => handlePlanFile(e.target.files?.[0])}
                 className="sr-only"
               />
@@ -368,7 +441,7 @@ export function IntakeScreen() {
                 onClick={() => planInputRef.current?.click()}
                 className="mt-3 min-h-[36px] rounded-md bg-cyan-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-cyan-600 disabled:opacity-60 dark:bg-cyan-600 dark:hover:bg-cyan-500"
               >
-                Choose Local plan.json
+                Choose Local .json / .pdf
               </button>
             </div>
 
@@ -460,6 +533,72 @@ export function IntakeScreen() {
                 </button>
               </div>
             )}
+
+            {/* Local PDF Inspection Summary (when a .pdf is uploaded) */}
+            {pdfInspection && pdfInspection.kind !== "terraform_plan_json" && (
+              <div
+                aria-label="Uploaded PDF document inspection"
+                className="space-y-2.5 rounded-md border border-sky-600/40 bg-sky-50/70 p-3.5 text-xs dark:border-sky-500/40 dark:bg-slate-950"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-semibold text-sky-900 dark:text-sky-200">
+                    <FileText className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                    PDF Inspected: {pdfInspection.filename}
+                  </span>
+                  <span className="rounded border border-sky-600/30 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-sky-800 dark:text-sky-300">
+                    {pdfInspection.kind === "blastgraph_report_json"
+                      ? "EMBEDDED_REPORT_JSON"
+                      : "PDF_TEXT_INSPECTED"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                  <div>PDF v{pdfInspection.pdfVersion}</div>
+                  <div>Pages: {pdfInspection.pageCount}</div>
+                  <div>Streams: {pdfInspection.decodedStreamCount}/{pdfInspection.streamCount}</div>
+                </div>
+                {pdfInspection.kind === "blastgraph_report_json" && pdfInspection.jsonBytes ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void importCloudReport(pdfInspection.jsonBytes!, null)}
+                    className="min-h-[34px] w-full rounded-md bg-cyan-700 py-1.5 text-xs font-semibold text-white hover:bg-cyan-600"
+                  >
+                    Open Extracted BlastGraph Report
+                  </button>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                      <span className="rounded bg-slate-200 px-2 py-0.5 text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                        AWS refs: {pdfInspection.detectedResources.length}
+                      </span>
+                      <span className="rounded bg-slate-200 px-2 py-0.5 text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                        CIDRs: {pdfInspection.detectedCidrs.length}
+                      </span>
+                      <span className="rounded bg-slate-200 px-2 py-0.5 text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                        IAM signals: {pdfInspection.detectedIamSignals.length}
+                      </span>
+                    </div>
+                    {pdfInspection.detectedResources.length > 0 && (
+                      <div className="font-mono text-[11px] text-cyan-800 dark:text-cyan-300">
+                        Detected resources: {pdfInspection.detectedResources.slice(0, 8).join(", ")}
+                      </div>
+                    )}
+                    <p className="text-[11px] text-slate-700 dark:text-slate-300">
+                      This PDF contains readable text without an embedded{" "}
+                      <code className="font-mono">terraform show -json</code> payload. Deterministic
+                      Engines 1–7 never fabricate attack paths from prose; export{" "}
+                      <code className="font-mono">terraform show -json tfplan &gt; plan.json</code>{" "}
+                      (or embed that JSON in the PDF) for full graph verification.
+                    </p>
+                    {pdfInspection.extractedText && (
+                      <pre className="max-h-36 overflow-auto rounded border border-slate-300 bg-white p-2 font-mono text-[10px] text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
+                        {pdfInspection.extractedText.slice(0, 2000)}
+                      </pre>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Right Column: Import BlastGraph Cloud Report + Session History */}
@@ -487,7 +626,7 @@ export function IntakeScreen() {
                     <input
                       id="cloud-report-input"
                       type="file"
-                      accept=".json,application/json"
+                      accept=".json,.pdf,application/json,application/pdf"
                       onChange={(e) => setSelectedReportFile(e.target.files?.[0] ?? null)}
                       className="sr-only"
                     />
@@ -495,7 +634,7 @@ export function IntakeScreen() {
                       htmlFor="cloud-report-input"
                       className="inline-flex min-h-[32px] cursor-pointer items-center rounded border border-slate-300 bg-slate-100 px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                     >
-                      Select report.json
+                      Select report (.json / .pdf)
                     </label>
                     <span className="min-w-0 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
                       {selectedReportFile ? selectedReportFile.name : "No report selected"}

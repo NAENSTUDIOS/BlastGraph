@@ -6,6 +6,7 @@ import { StagePipelinePanel } from "../shared/components/StagePipelinePanel";
 import { buildStandaloneHtmlReport } from "../shared/utils/htmlReportExport";
 import { computeBlastRadiusCone, computeChokePoints } from "../shared/utils/graphIntelligence";
 import { encodeCanonicalJcs, verifyCloudReportImport } from "../shared/utils/reportVerification";
+import { inspectUploadedPdf } from "../shared/utils/pdfPlanExtractor";
 import type { ReportDocument } from "../shared/types/reportSchema";
 
 function makeSampleReport(title = "Confirmed attack path"): ReportDocument {
@@ -554,5 +555,43 @@ describe("BlastGraph Security Workbench", () => {
     expect(screen.getByRole("dialog", { name: /Command palette search/i })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: /Command palette search/i })).not.toBeInTheDocument();
+  });
+
+  it("extracts embedded Terraform plan JSON and scans text-only PDFs offline cleanly", async () => {
+    const tfJson = JSON.stringify({
+      format_version: "1.2",
+      terraform_version: "1.9.5",
+      resource_changes: [
+        { address: "aws_instance.bastion", type: "aws_instance", change: { actions: ["create"], after: {} } },
+      ],
+    });
+    const escaped = tfJson.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+    const streamBody = `BT /F1 10 Tf (${escaped}) Tj ET`;
+    const pdfPlanBytes = new TextEncoder().encode(
+      `%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n2 0 obj << /Type /Page >> endobj\n3 0 obj << /Length ${streamBody.length} >>\nstream\n${streamBody}\nendstream\n%%EOF`,
+    );
+
+    const parsedPlan = await inspectUploadedPdf("plan_export.pdf", pdfPlanBytes);
+    expect(parsedPlan.kind).toBe("terraform_plan_json");
+    expect(parsedPlan.jsonText).toContain("aws_instance.bastion");
+    expect(parsedPlan.jsonBytes).toBeTruthy();
+
+    const textStream = "BT (Terraform plan: aws_instance.bastion 0.0.0.0/0 sts:AssumeRole) Tj ET";
+    const pdfTextBytes = new TextEncoder().encode(
+      `%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Length ${textStream.length} >>\nstream\n${textStream}\nendstream\n%%EOF`,
+    );
+    const parsedText = await inspectUploadedPdf("notes.pdf", pdfTextBytes);
+    expect(parsedText.kind).toBe("pdf_text_only");
+    expect(parsedText.detectedResources).toContain("aws_instance.bastion");
+    expect(parsedText.detectedCidrs).toContain("0.0.0.0/0");
+    expect(parsedText.detectedIamSignals).toContain("sts:AssumeRole");
+
+    render(<App />);
+    const input = document.getElementById("plan-file-input") as HTMLInputElement;
+    expect(input.accept).toContain(".pdf");
+    const file = new File([pdfTextBytes], "notes.pdf", { type: "application/pdf" });
+    Object.defineProperty(file, "arrayBuffer", { value: async () => pdfTextBytes.buffer });
+    fireEvent.change(input, { target: { files: [file] } });
+    expect(await screen.findByText(/PDF Inspected: notes\.pdf/i)).toBeInTheDocument();
   });
 });
